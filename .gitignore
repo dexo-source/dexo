@@ -1,0 +1,52 @@
+# 构建产物
+/bin/
+/build/
+/dist/
+/dexo
+/dexo-server
+*.exe
+*.test
+*.a
+*.o
+*.so
+*.dylib
+*.dll
+
+# 测试覆盖率与本地缓存
+/coverage/
+/coverage.out
+/coverage.html
+*.coverprofile
+/.cache/
+/.gocache/
+
+# 本地数据库及 SQLite 临时文件
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# 本地环境配置，保留可共享的配置模板
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# 运行日志
+/logs/
+*.log
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+*~
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
