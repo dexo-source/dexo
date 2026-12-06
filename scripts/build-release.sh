@@ -50,7 +50,7 @@ for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 wi
   echo "正在构建 ${target}…"
   mkdir -p "$package_dir"
   CGO_ENABLED=0 GOOS="$target_os" GOARCH="$target_arch" \
-    go build -mod=readonly -trimpath -ldflags="-s -w" -o "$package_dir/$binary" ./cmd/dexo
+    go build -mod=readonly -trimpath -ldflags="-s -w -X dexo/internal/client/cli.version=$version" -o "$package_dir/$binary" ./cmd/dexo
   cp README.md "$package_dir/README.md"
   if [[ $target_os == windows ]]; then
     (cd "$package_dir" && zip -q "$work_dir/archives/$name.zip" "$binary" README.md)

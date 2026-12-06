@@ -15,6 +15,8 @@ import (
 // Execute 执行命令，并管理本次执行的日志生命周期。
 func Execute(ctx context.Context, args []string) (err error) {
 	rootCmd := NewRootCommand()
+	// 保证 nil 表示没有参数，而不是由 Cobra 回退到读取进程参数。
+	rootCmd.SetArgs(append([]string{}, args...))
 	// 先解析全局日志参数，子命令在 Logger 创建后组装。
 	rootCmd.FParseErrWhitelist.UnknownFlags = true
 	if err := rootCmd.ParseFlags(args); err != nil {
@@ -22,6 +24,14 @@ func Execute(ctx context.Context, args []string) (err error) {
 	}
 	// 子命令自己的参数交给完整命令树校验，不能在这里被根命令拒绝。
 	rootCmd.FParseErrWhitelist.UnknownFlags = false
+	showVersion, err := rootCmd.Flags().GetBool("version")
+	if err != nil {
+		return err
+	}
+	// 版本查询只输出构建信息，不依赖可写的日志目录。
+	if showVersion || rootCmd.Flags().Arg(0) == "version" {
+		return rootCmd.ExecuteContext(ctx)
+	}
 	debug, err := rootCmd.Flags().GetBool("debug")
 	if err != nil {
 		return err
@@ -36,9 +46,7 @@ func Execute(ctx context.Context, args []string) (err error) {
 		}
 	}()
 	logger.DebugContext(ctx, "日志初始化完成")
-	rootCmd.AddCommand(NewInitCommand(logger), NewAuthCommand(logger), NewGitCommand(logger))
-	// 保证 nil 表示没有参数，而不是由 Cobra 回退到读取进程参数。
-	rootCmd.SetArgs(append([]string{}, args...))
+	rootCmd.AddCommand(NewInitCommand(logger), NewAuthCommand(logger), NewGitCommand(logger), NewSelfUpdateCommand(logger))
 	return rootCmd.ExecuteContext(ctx)
 }
 
@@ -46,6 +54,7 @@ func Execute(ctx context.Context, args []string) (err error) {
 func NewRootCommand() *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:           "dexo",
+		Version:       version,
 		Short:         "简化开发与发布的命令行工具",
 		Long:          "Dexo 通过交互操作和项目配置，简化日常 Git 工作流与项目发布。",
 		Args:          cobra.NoArgs,
@@ -60,6 +69,9 @@ func NewRootCommand() *cobra.Command {
 	}
 	rootCmd.PersistentFlags().BoolP("debug", "d", false, "启用 Debug 日志，输出到控制台和日志文件")
 	rootCmd.InitDefaultHelpFlag()
+	rootCmd.SetVersionTemplate("dexo {{.Version}}\n")
+	rootCmd.InitDefaultVersionFlag()
+	rootCmd.AddCommand(NewVersionCommand())
 	return rootCmd
 }
 

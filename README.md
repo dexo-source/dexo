@@ -2,7 +2,7 @@
 
 Dexo 是面向团队的开发命令行工具，通过交互菜单和项目配置，固化项目接入、凭据管理与 Git 工作流。
 
-项目目前处于开发阶段，已实现本地功能分支工作流（`local-feature`）。发布、程序自动更新和服务端功能尚未实现。
+项目目前处于开发阶段，已实现本地功能分支工作流（`local-feature`）及程序版本查询、自更新。项目发布和服务端功能尚未实现。
 
 ## 当前能力
 
@@ -41,7 +41,26 @@ go install ./cmd/dexo
 bash scripts/build-release.sh v0.1.0
 ```
 
-脚本需要 Bash、Go、tar、zip，以及 shasum 或 sha256sum。可从任意目录通过脚本路径调用；不传版本号时使用 `dev`。版本号用于发布包命名，暂不写入程序版本信息。
+脚本需要 Bash、Go、tar、zip，以及 shasum 或 sha256sum。可从任意目录通过脚本路径调用；不传版本号时使用 `dev`。版本号同时用于发布包命名和程序版本信息。
+
+安装后可通过以下命令核对版本，两种方式输出一致，例如 `dexo v0.1.0-beta.3`。直接使用 `go run` 或普通 `go build` 构建时默认显示 `dexo dev`。
+
+```bash
+dexo version
+dexo --version
+```
+
+通过 GitHub Release 更新已安装的 Dexo：
+
+```bash
+dexo update                # 更新到最新稳定版
+dexo update --prerelease   # 允许更新到测试版
+dexo version              # 检查安装后的版本
+```
+
+更新会选择官方仓库 `dexo-source/dexo` 已发布且适用于当前系统、架构的更高版本，下载并校验 `checksums.txt` 后替换当前可执行文件，不自动降级，也不安装 Release 草稿。`--prerelease` 同时允许稳定版和测试版，按版本号选择。开发构建（`dev`）需先手动安装 Release 版本。
+
+更新需要网络连接和安装目录的写入权限。下载或校验失败时不会替换程序，替换失败时尝试回滚；如提示回滚失败，请手动重新安装。程序更新不重建本地数据库，已有凭据和项目配置继续保留，数据库仍在需要它的命令启动时执行版本迁移。
 
 产物位于 `dist/v0.1.0/`，覆盖 macOS（darwin）、Linux、Windows 的 amd64 和 arm64，共六个包。macOS 和 Linux 使用 `.tar.gz`，Windows 使用 `.zip`，每个包包含可执行文件和 README，另生成 `checksums.txt`。全部构建成功后才输出产物，重复构建会覆盖同版本的同名文件。
 

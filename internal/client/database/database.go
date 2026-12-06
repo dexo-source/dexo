@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"dexo/internal/client/database/migrations"
 
@@ -51,6 +52,10 @@ func Close(db *gorm.DB) error {
 }
 
 func open(path string) (*gorm.DB, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("解析数据库路径失败: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, fmt.Errorf("创建数据库目录失败: %w", err)
 	}
@@ -67,11 +72,7 @@ func open(path string) (*gorm.DB, error) {
 		return nil, fmt.Errorf("关闭数据库文件失败: %w", closeErr)
 	}
 
-	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	query := dsn.Query()
-	query.Set("_pragma", "busy_timeout(5000)")
-	dsn.RawQuery = query.Encode()
-	sqlDB, err := sql.Open("sqlite", dsn.String())
+	sqlDB, err := sql.Open("sqlite", sqliteDSN(filepath.ToSlash(path)))
 	if err != nil {
 		return nil, fmt.Errorf("打开数据库连接失败: %w", err)
 	}
@@ -96,4 +97,17 @@ func open(path string) (*gorm.DB, error) {
 		return nil, fmt.Errorf("初始化 GORM 失败: %w", err)
 	}
 	return database, nil
+}
+
+// sqliteDSN 将使用正斜杠的绝对路径转换为 SQLite URI，保留特殊字符转义。
+func sqliteDSN(path string) string {
+	// Windows 盘符前必须有 /，否则 URL.String 会将盘符放进 authority。
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	dsn := url.URL{Scheme: "file", Path: path}
+	query := dsn.Query()
+	query.Set("_pragma", "busy_timeout(5000)")
+	dsn.RawQuery = query.Encode()
+	return dsn.String()
 }

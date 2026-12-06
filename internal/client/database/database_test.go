@@ -1,14 +1,39 @@
 package database
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 )
 
+func TestSQLiteDSN(t *testing.T) {
+	for _, tc := range []struct{ path, wantPath string }{
+		{"C:/Users/Alice/AppData/Roaming/dexo/dexo.db", "/C:/Users/Alice/AppData/Roaming/dexo/dexo.db"},
+		{"D:/用户/配置 #?%/dexo.db", "/D:/用户/配置 #?%/dexo.db"},
+		{"/Users/alice/Library/Application Support/dexo/dexo.db", "/Users/alice/Library/Application Support/dexo/dexo.db"},
+		{"/home/alice/.config/dexo/dexo.db", "/home/alice/.config/dexo/dexo.db"},
+		{"//server/share/dexo/dexo.db", "//server/share/dexo/dexo.db"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			dsn := sqliteDSN(tc.path)
+			parsed, err := url.Parse(dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parsed.Scheme != "file" || parsed.Host != "" || parsed.Opaque != "" || parsed.Path != tc.wantPath || parsed.Fragment != "" {
+				t.Fatalf("数据库路径应位于 URI path 中，不能成为 authority: %s", dsn)
+			}
+			if parsed.Query().Get("_pragma") != "busy_timeout(5000)" || len(parsed.Query()) != 1 {
+				t.Fatalf("数据库路径不能破坏查询参数: %s", dsn)
+			}
+		})
+	}
+}
+
 func TestOpen(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "配置 #?", "dexo.db")
+	path := filepath.Join(t.TempDir(), "配置 #%", "dexo.db")
 	db, err := open(path)
 	if err != nil {
 		t.Fatal(err)

@@ -13,7 +13,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test-database-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Test Windows database
+        run: go test ./internal/client/database/... -timeout 2m -count=1
+
   release:
+    needs: test-database-windows
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
