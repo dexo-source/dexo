@@ -168,6 +168,8 @@ func TestInitCreateRepositoryFailures(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TERM", "dumb")
+			// 使用测试身份通过创建前检查，不依赖运行机器上的 Git 配置。
+			installInitCreateGit(t, "exit 99")
 			dir := t.TempDir()
 			client := &initCreatePlatform{getErr: tc.getErr, verifyErr: tc.verifyErr, createErr: tc.createErr}
 			var output bytes.Buffer
