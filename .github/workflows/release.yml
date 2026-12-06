@@ -1,0 +1,79 @@
+name: Release draft
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      CGO_ENABLED: '0'
+
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Validate version tag
+        id: version
+        run: |
+          core='(0|[1-9][0-9]*)'
+          identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          pattern="^v${core}\.${core}\.${core}(-${identifier}(\.${identifier})*)?$"
+          if [[ ! $RELEASE_TAG =~ $pattern ]]; then
+            echo '::error::版本 Tag 格式应为 v1.2.3 或 v1.2.3-beta.1，不支持构建元数据（+）。'
+            exit 1
+          fi
+          prerelease=false
+          if [[ $RELEASE_TAG == *-* ]]; then
+            prerelease=true
+          fi
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test ./... -timeout 5m
+
+      - name: Build release packages
+        run: bash scripts/build-release.sh "$RELEASE_TAG"
+
+      - name: Create or update release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          assets=("dist/$RELEASE_TAG/"*.tar.gz "dist/$RELEASE_TAG/"*.zip "dist/$RELEASE_TAG/checksums.txt")
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ $draft != true ]]; then
+              echo '::error::该版本已经发布，不能覆盖。请使用新的版本 Tag。'
+              exit 1
+            fi
+            gh release edit "$RELEASE_TAG" --prerelease="$PRERELEASE"
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --verify-tag --draft --prerelease="$PRERELEASE" \
+              --title "$RELEASE_TAG" --generate-notes
+          fi
+          url=$(gh release view "$RELEASE_TAG" --json url --jq '.url')
+          printf 'Release 草稿已准备完成，请检查附件和版本说明后手动发布：%s\n' "$url" >> "$GITHUB_STEP_SUMMARY"

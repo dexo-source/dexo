@@ -47,6 +47,20 @@ bash scripts/build-release.sh v0.1.0
 
 将六个压缩包和 `checksums.txt` 上传到 GitHub Release 的 Assets 即可。构建关闭 CGO，无需交叉 C 编译器；使用者仍需自行安装 Git。在下载目录可执行 `shasum -a 256 -c checksums.txt` 或 `sha256sum -c checksums.txt` 校验文件。
 
+也可以通过 GitHub Actions 自动准备 Release 草稿。先提交并推送包含 `.github/workflows/release.yml` 的代码，再为需要发布的提交创建并推送版本 Tag：
+
+```bash
+# 测试版示例；稳定版改用 v0.1.0
+git tag v0.1.0-beta.1
+git push origin v0.1.0-beta.1
+```
+
+工作流使用 Tag 对应的代码和 `go.mod` 指定的 Go 版本，先运行测试，再调用上述构建脚本，上传六个压缩包和校验文件，自动生成版本说明。`v0.1.0` 为稳定版草稿，`v0.1.0-beta.1`、`v0.1.0-rc.1` 等带预发布后缀的版本为 Pre-release 草稿；不支持 `+` 构建元数据。
+
+在仓库 Actions 页面确认执行成功后，进入 Releases 检查草稿和附件，再手动点击发布。重跑工作流会更新同版本草稿的同名附件并保留版本说明，已经发布的版本会拒绝覆盖。草稿及其附件在上传失败时可能不完整，请确认工作流成功后再发布。
+
+工作流使用 GitHub 自动提供的 `GITHUB_TOKEN` 和 `contents: write` 权限，无需配置个人 Token，也不读取 Dexo 本地保存的凭据；仓库需启用 GitHub Actions，组织策略需允许该工作流及写权限。
+
 创建提交前，请配置 Git 身份：
 
 ```bash
