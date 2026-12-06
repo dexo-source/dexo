@@ -103,7 +103,7 @@ func TestInitCreateAndCloneRepository(t *testing.T) {
 			t.Setenv("DEXO_TEST_REMOTE", repository.CloneURL)
 			installInitCreateGit(t, `
 [ "$DEXO_GIT_TOKEN" = selected-token ] || exit 81
-exec "$DEXO_TEST_GIT" -c "url.$DEXO_TEST_SOURCE.insteadOf=$DEXO_TEST_REMOTE" -c protocol.file.allow=always "$@"
+GIT_ALLOW_PROTOCOL=file exec "$DEXO_TEST_GIT" -c "url.$DEXO_TEST_SOURCE.insteadOf=$DEXO_TEST_REMOTE" -c protocol.file.allow=always "$@"
 `)
 			var output, prompts bytes.Buffer
 			cmd := NewInitCommand(slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -238,7 +238,7 @@ func installInitCreateGit(t *testing.T, script string) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\n"+`
 case "$*" in
-    "config --null --get-urlmatch http "*) exit 1 ;;
+    "ls-remote --get-url -- "*) printf '%s\n' "$4"; exit 0 ;;
     *"var GIT_AUTHOR_IDENT"*|*"var GIT_COMMITTER_IDENT"*)
         [ "$DEXO_TEST_IDENTITY_FAILURE" = 1 ] && exit 128
         printf 'Dexo Test <dexo@example.invalid> 0 +0000\n'

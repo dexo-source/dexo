@@ -29,6 +29,8 @@ var ErrDetachedHEAD = errors.New("当前处于 detached HEAD 状态")
 
 var ErrNoTags = errors.New("远端没有可用于修复的 Tag")
 
+var ErrURLRewritten = errors.New("Git 配置重写了仓库地址；Token 操作需要直接使用原始 HTTPS 地址，请检查 url.*.insteadOf / pushInsteadOf 配置")
+
 // ConflictError 保留冲突文件及 Git 错误，调用方可以展示现场而不自动回滚。
 type ConflictError struct {
 	Operation string
@@ -80,43 +82,17 @@ func (c *Client) Clone(ctx context.Context, input CloneInput) error {
 	if len(entries) != 0 {
 		return fmt.Errorf("克隆目录不为空，请在空目录中重试")
 	}
-	command, err := c.networkCommand(ctx, u, networkCredential{Username: input.Username, Token: input.Token},
-		"clone", "--origin", "origin", "--no-recurse-submodules", "--template=", "--", input.URL, ".")
+	effective, err := c.run(ctx, "ls-remote", "--get-url", "--", input.URL)
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(effective) != input.URL {
+		return ErrURLRewritten
+	}
+	command := c.authenticatedCommand(ctx, u, networkCredential{Username: input.Username, Token: input.Token},
+		"clone", "--origin", "origin", "--no-recurse-submodules", "--template=", "--", input.URL, ".")
 	_, err = c.execute(ctx, command, networkCredential{Username: input.Username, Token: input.Token})
 	return err
-}
-
-// httpTransportConfig 仅继承目标 URL 的 HTTPS 传输设置，不加载账号或地址重写配置。
-func (c *Client) httpTransportConfig(ctx context.Context, address string) ([]string, error) {
-	output, err := c.run(ctx, "config", "--null", "--get-urlmatch", "http", address)
-	var exitErr *exec.ExitError
-	if err != nil && !(errors.As(err, &exitErr) && exitErr.ExitCode() == 1) {
-		return nil, fmt.Errorf("读取 Git HTTPS 配置失败: %w", err)
-	}
-	var env []string
-	count := 0
-	for _, entry := range strings.Split(output, "\x00") {
-		key, value, ok := strings.Cut(entry, "\n")
-		if !ok {
-			continue
-		}
-		switch key {
-		case "http.sslbackend", "http.sslcainfo", "http.sslcapath", "http.sslversion", "http.sslcipherlist",
-			"http.schannelcheckrevoke", "http.schannelusesslcainfo", "http.proxy", "http.proxyauthmethod":
-			env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", count, key), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", count, value))
-			count++
-		}
-	}
-	env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(count))
-	for _, key := range []string{"GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_SSL_VERSION", "GIT_SSL_CIPHER_LIST"} {
-		if value, ok := os.LookupEnv(key); ok {
-			env = append(env, key+"="+value)
-		}
-	}
-	return env, nil
 }
 
 func redactGitDiagnostics(details, username, token string) string {
@@ -577,7 +553,7 @@ const credentialHelper = `!f() {
 }; f`
 
 func (c *Client) remoteAddresses(ctx context.Context, remote string, push bool) ([]string, error) {
-	// 读取原始地址，避免在认证隔离之前被 insteadOf / pushInsteadOf 改写。
+	// 对比原始地址与 Git 的有效地址，拒绝与所选仓库不一致的重写。
 	pattern := `^remote\.` + regexp.QuoteMeta(remote) + `\.(url|pushurl)$`
 	output, err := c.run(ctx, "config", "--null", "--get-regexp", pattern)
 	if err != nil {
@@ -607,6 +583,17 @@ func (c *Client) remoteAddresses(ctx context.Context, remote string, push bool) 
 	}
 	if !push {
 		urls = urls[:1]
+	}
+	args := []string{"remote", "get-url"}
+	if push {
+		args = append(args, "--push", "--all")
+	}
+	effective, err := c.run(ctx, append(args, "--", remote)...)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Equal(strings.Split(strings.TrimSpace(effective), "\n"), urls) {
+		return nil, ErrURLRewritten
 	}
 	return urls, nil
 }
@@ -672,10 +659,7 @@ func (c *Client) runNetwork(ctx context.Context, remote string, push bool, args 
 		default:
 			return "", errors.New("项目凭据的平台不受支持，请执行 dexo auth use 重新绑定")
 		}
-		command, err := c.networkCommand(ctx, u, credential, commandArgs...)
-		if err != nil {
-			return "", err
-		}
+		command := c.authenticatedCommand(ctx, u, credential, commandArgs...)
 		part, err := c.execute(ctx, command, credential)
 		if err != nil {
 			return "", err
@@ -683,17 +667,6 @@ func (c *Client) runNetwork(ctx context.Context, remote string, push bool, args 
 		output.WriteString(part)
 	}
 	return output.String(), nil
-}
-
-// networkCommand 让 clone、fetch、push 等 HTTPS 操作使用同一套传输配置。
-func (c *Client) networkCommand(ctx context.Context, u *url.URL, credential networkCredential, args ...string) (*exec.Cmd, error) {
-	transportEnv, err := c.httpTransportConfig(ctx, u.String())
-	if err != nil {
-		return nil, err
-	}
-	command := c.authenticatedCommand(ctx, u, credential, args...)
-	command.Env = append(command.Env, transportEnv...)
-	return command, nil
 }
 
 func (c *Client) projectCredential(ctx context.Context) (_ *model.Credential, err error) {
@@ -714,16 +687,20 @@ func (c *Client) projectCredential(ctx context.Context) (_ *model.Credential, er
 }
 
 func (c *Client) authenticatedCommand(ctx context.Context, u *url.URL, credential networkCredential, args ...string) *exec.Cmd {
+	scope := "credential." + u.String() + "."
+	httpScope := "http." + u.String() + "."
 	options := []string{
-		"-c", "credential.helper=", "-c", "credential.helper=" + credentialHelper,
-		"-c", "credential.useHttpPath=true", "-c", "http.followRedirects=false",
-		"-c", "http.extraHeader=", "-c", "http." + u.String() + ".extraHeader=",
-		"-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+		"-c", scope + "helper=", "-c", scope + "helper=" + credentialHelper,
+		"-c", scope + "useHttpPath=true", "-c", "credential.interactive=false",
+		"-c", httpScope + "followRedirects=false", "-c", httpScope + "extraHeader=",
 	}
 	command := c.command(ctx, append(options, args...)...)
 	command.Env = nil
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "GIT_") && !strings.HasPrefix(entry, "DEXO_GIT_") {
+		key, _, _ := strings.Cut(entry, "=")
+		key = strings.ToUpper(key)
+		// 仅移除可能绕过脱敏写出认证信息的 Git 跟踪及旧 Dexo 凭据。
+		if !strings.HasPrefix(key, "GIT_TRACE") && key != "GIT_CURL_VERBOSE" && !strings.HasPrefix(key, "DEXO_GIT_") {
 			command.Env = append(command.Env, entry)
 		}
 	}
@@ -736,7 +713,7 @@ func (c *Client) authenticatedCommand(ctx context.Context, u *url.URL, credentia
 		host = u.Host
 	}
 	command.Env = append(command.Env,
-		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=",
+		"GIT_ALLOW_PROTOCOL=https", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=",
 		"DEXO_GIT_HOST="+host, "DEXO_GIT_PATH="+strings.TrimPrefix(u.Path, "/"),
 		"DEXO_GIT_USERNAME="+credential.Username, "DEXO_GIT_TOKEN="+credential.Token)
 	return command

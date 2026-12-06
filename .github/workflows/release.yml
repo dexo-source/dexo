@@ -35,7 +35,7 @@ jobs:
       - name: Test Windows database
         run: go test ./internal/client/database/... -timeout 2m -count=1
       - name: Test Windows Git HTTPS configuration and credentials
-        run: go test ./internal/client/app/git -run '^(TestGitCommandError|TestRemoteAddressesIgnoreSSHRewrites|TestCloneCredentialHelper|TestNetworkHTTPConfig|TestAuthenticatedCommandCredentialScope|TestCredentialHelperRejectsDifferentPlatform)$' -timeout 2m -count=1
+        run: go test ./internal/client/app/git -run '^(TestGitCommandError|TestRemoteAddressesAndRewriteChecks|TestCloneRejectsRewrites|TestAuthenticatedCommandHTTPSOnly|TestCloneCredentialHelper|TestNetworkHTTPConfig|TestAuthenticatedCommandCredentialScope|TestCredentialHelperRejectsDifferentPlatform)$' -timeout 2m -count=1
 
   release:
     needs: test-database-windows

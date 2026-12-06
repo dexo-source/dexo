@@ -1,6 +1,7 @@
 package git
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -28,7 +29,7 @@ func TestCloneFailureDiagnostics(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gitDir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(gitDir, "git"), []byte("#!/bin/sh\n[ \"$1\" = config ] && exit 1\nprintf '%s' \"$DEXO_TEST_CLONE_ERROR\" >&2\nexit 128\n"), 0700); err != nil {
+			if err := os.WriteFile(filepath.Join(gitDir, "git"), []byte("#!/bin/sh\nif [ \"$2\" = --get-url ]; then printf '%s\\n' \"$4\"; exit 0; fi\nprintf '%s' \"$DEXO_TEST_CLONE_ERROR\" >&2\nexit 128\n"), 0700); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", gitDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -102,12 +103,12 @@ func TestGitCommandError(t *testing.T) {
 	}
 }
 
-func TestRemoteAddressesIgnoreSSHRewrites(t *testing.T) {
+func TestRemoteAddressesAndRewriteChecks(t *testing.T) {
 	for _, remote := range []string{"origin", "team.backup"} {
 		t.Run(remote, func(t *testing.T) {
 			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 			global := filepath.Join(t.TempDir(), "gitconfig")
-			if err := os.WriteFile(global, []byte("[url \"git@github.com:\"]\n insteadOf = https://github.com/\n pushInsteadOf = https://github.com/\n"), 0600); err != nil {
+			if err := os.WriteFile(global, nil, 0600); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("GIT_CONFIG_GLOBAL", global)
@@ -117,9 +118,6 @@ func TestRemoteAddressesIgnoreSSHRewrites(t *testing.T) {
 			const second = "https://github.com/team/second.git"
 			testGit(t, dir, "remote", "add", remote, first)
 			testGit(t, dir, "config", "--add", "remote."+remote+".url", second)
-			if !strings.HasPrefix(testGit(t, dir, "remote", "get-url", remote), "git@") {
-				t.Fatal("测试应覆盖真实的 HTTPS 到 SSH 地址重写")
-			}
 			client := NewClient(dir)
 			for _, tc := range []struct {
 				push bool
@@ -141,7 +139,63 @@ func TestRemoteAddressesIgnoreSSHRewrites(t *testing.T) {
 			if _, err := client.remoteAddresses(context.Background(), "missing", false); err == nil {
 				t.Fatal("未配置远端时应明确报错")
 			}
+			if err := os.WriteFile(global, []byte("[url \"git@github.com:\"]\n insteadOf = https://github.com/\n pushInsteadOf = https://github.com/\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, push := range []bool{false, true} {
+				if _, err := client.remoteAddresses(context.Background(), remote, push); !errors.Is(err, ErrURLRewritten) {
+					t.Fatalf("应明确拒绝与所选仓库不一致的重写: %v", err)
+				}
+			}
+			testGit(t, dir, "config", "--unset-all", "remote."+remote+".pushurl")
+			if err := os.WriteFile(global, []byte("[url \"git@github.com:\"]\n pushInsteadOf = https://github.com/\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.remoteAddresses(context.Background(), remote, false); err != nil {
+				t.Fatalf("只影响 push 的重写不应阻止 fetch: %v", err)
+			}
+			if _, err := client.remoteAddresses(context.Background(), remote, true); !errors.Is(err, ErrURLRewritten) {
+				t.Fatalf("应识别只影响 push 的重写: %v", err)
+			}
 		})
+	}
+}
+
+func TestCloneRejectsRewrites(t *testing.T) {
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	global := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(global, []byte("[url \"git@github.com:\"]\n insteadOf = https://github.com/\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", global)
+	dir := t.TempDir()
+	err := NewClient(dir).Clone(context.Background(), CloneInput{URL: "https://github.com/team/project.git", Username: "x-access-token", Token: "selected-secret"})
+	if !errors.Is(err, ErrURLRewritten) {
+		t.Fatalf("clone 应在连接前明确拒绝地址重写: %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatal("地址重写检查不能初始化目录或修改仓库")
+	}
+}
+
+func TestAuthenticatedCommandHTTPSOnly(t *testing.T) {
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("LC_ALL", "C")
+	global := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(global, []byte("[protocol \"ssh\"]\n allow = always\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", global)
+	// 即使测试失败也只会调用 git --version，不会建立 SSH 连接。
+	t.Setenv("GIT_SSH_COMMAND", "git --version")
+	u, _ := url.Parse("https://github.com/team/project.git")
+	client := NewClient(t.TempDir())
+	credential := networkCredential{Username: "x-access-token", Token: "selected-secret"}
+	command := client.authenticatedCommand(context.Background(), u, credential, "ls-remote", "--", "ssh://example.invalid/repo.git")
+	_, err := client.execute(context.Background(), command, credential)
+	var commandErr *CommandError
+	if !errors.As(err, &commandErr) || !strings.Contains(commandErr.Stderr, "not allowed") {
+		t.Fatalf("本次 HTTPS 协议限制必须覆盖继承的 SSH 放行配置: %v", err)
 	}
 }
 
@@ -193,7 +247,7 @@ func TestAuthenticatedNetworkCommands(t *testing.T) {
 for arg do
     case "$arg" in *selected-secret*) exit 83 ;; esac
 done
-exec "$DEXO_TEST_GIT" -c "url.$DEXO_TEST_SOURCE.insteadOf=$DEXO_TEST_REMOTE" -c protocol.file.allow=always "$@"
+GIT_ALLOW_PROTOCOL=file exec "$DEXO_TEST_GIT" -c "url.$DEXO_TEST_SOURCE.insteadOf=$DEXO_TEST_REMOTE" -c protocol.file.allow=always "$@"
 `)
 			client := NewClient(f.dir)
 			u, err := url.Parse(remoteURL)
@@ -208,10 +262,7 @@ exec "$DEXO_TEST_GIT" -c "url.$DEXO_TEST_SOURCE.insteadOf=$DEXO_TEST_REMOTE" -c 
 				{"push", "--no-force", "--no-mirror", "--no-follow-tags", "--recurse-submodules=no", "--", remoteURL, "refs/heads/dev:refs/heads/dev"},
 			}
 			for _, args := range commands {
-				command, err := client.networkCommand(context.Background(), u, credential, args...)
-				if err != nil {
-					t.Fatal(err)
-				}
+				command := client.authenticatedCommand(context.Background(), u, credential, args...)
 				if output, err := command.CombinedOutput(); err != nil {
 					t.Fatalf("git %s 认证传递失败: %v / %s", args[0], err, output)
 				}
@@ -244,6 +295,8 @@ func TestNetworkOperationsCanceled(t *testing.T) {
 }
 
 func TestCredentialHelperRejectsDifferentPlatform(t *testing.T) {
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	u, err := url.Parse("https://gitlab.com/team/project.git")
 	if err != nil {
 		t.Fatal(err)
@@ -270,6 +323,8 @@ func TestNetworkURLValidation(t *testing.T) {
 }
 
 func TestAuthenticatedCommandCredentialScope(t *testing.T) {
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	u, err := url.Parse("https://github.com/team/project.git")
 	if err != nil {
 		t.Fatal(err)
@@ -303,6 +358,8 @@ func TestAuthenticatedCommandCredentialScope(t *testing.T) {
 }
 
 func TestCloneCredentialHelper(t *testing.T) {
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	u, err := url.Parse("https://github.com/team/project.git")
 	if err != nil {
 		t.Fatal(err)
@@ -362,12 +419,15 @@ func TestNetworkHTTPConfig(t *testing.T) {
 [http "https://github.com"]
     sslBackend = openssl
     sslCAInfo = C:/Test CA/roots.pem
+    curloptResolve = github.com:443:192.0.2.1
+    version = HTTP/1.1
 [http "https://gitlab.com"]
     sslBackend = schannel
 [credential]
-    helper = stale-helper
-[url "ssh://git@github.com/"]
-    insteadOf = https://github.com/
+    username = stale-account
+    helper = "!echo stale-helper-invoked >&2; exit 97"
+[credential "https://github.com"]
+    helper = "!echo scoped-helper-invoked >&2; exit 98"
 `
 			}
 			if name == "invalid_config" {
@@ -379,10 +439,14 @@ func TestNetworkHTTPConfig(t *testing.T) {
 			t.Setenv("GIT_CONFIG_GLOBAL", configPath)
 			t.Setenv("GIT_SSL_CAINFO", "C:/Environment CA/roots.pem")
 			t.Setenv("GIT_SSL_NO_VERIFY", "true")
+			t.Setenv("GIT_TRACE_CURL", filepath.Join(t.TempDir(), "trace.txt"))
+			t.Setenv("GIT_CURL_VERBOSE", "1")
+			t.Setenv("GIT_ALLOW_PROTOCOL", "ssh:file")
 			const address = "https://github.com/team/project.git"
 			client := NewClient(t.TempDir())
 			u, _ := url.Parse(address)
-			command, err := client.networkCommand(context.Background(), u, networkCredential{Username: "x-access-token", Token: "selected-secret"}, "config", "--null", "--list")
+			command := client.authenticatedCommand(context.Background(), u, networkCredential{Username: "x-access-token", Token: "selected-secret"}, "config", "--null", "--list")
+			output, err := command.Output()
 			if name == "invalid_config" {
 				if err == nil {
 					t.Fatal("配置损坏时应报错，不能静默换用其他 TLS 设置")
@@ -392,27 +456,42 @@ func TestNetworkHTTPConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			output, err := command.Output()
-			if err != nil {
-				t.Fatalf("应能读取网络操作子进程的有效配置: %v", err)
-			}
 			settings := map[string]string{}
 			for _, entry := range strings.Split(string(output), "\x00") {
 				if key, value, ok := strings.Cut(entry, "\n"); ok {
 					settings[key] = value
 				}
 			}
-			if name == "url_scoped_transport" && (settings["http.sslbackend"] != "openssl" || settings["http.sslcainfo"] != "C:/Test CA/roots.pem" || settings["http.proxy"] != "http://proxy-user:proxy-secret@proxy.example:8080") {
-				t.Fatal("网络操作应继承目标 URL 的 SSL 后端、CA 和代理配置")
+			if name == "url_scoped_transport" && (settings["http.https://github.com.sslbackend"] != "openssl" || settings["http.https://github.com.sslcainfo"] != "C:/Test CA/roots.pem" || settings["http.proxy"] != "http://proxy-user:proxy-secret@proxy.example:8080" || settings["http.https://github.com.curloptresolve"] == "" || settings["http.https://github.com.version"] != "HTTP/1.1" || settings["http.sslverify"] != "false") {
+				t.Fatal("应直接继承 Git 的网络配置，包括自定义 DNS 和 HTTP 版本，不重建白名单")
 			}
 			if name == "no_config" && settings["http.sslbackend"] != "" {
 				t.Fatal("未配置时应保持 Git 默认后端")
 			}
-			if settings["credential.helper"] != credentialHelper || settings["http.sslverify"] != "" || strings.Contains(string(output), "stale-secret") || strings.Contains(string(output), "insteadof") {
-				t.Fatal("不能恢复旧凭据、地址重写或自动关闭证书校验")
+			if settings["credential."+address+".helper"] != credentialHelper {
+				t.Fatal("应只覆盖目标仓库的凭据 helper")
 			}
-			if !slices.Contains(command.Env, "GIT_SSL_CAINFO=C:/Environment CA/roots.pem") || slices.Contains(command.Env, "GIT_SSL_NO_VERIFY=true") {
-				t.Fatal("应保留 CA 环境设置，不自动关闭校验")
+			env := command.Environ()
+			if !slices.Contains(env, "GIT_SSL_CAINFO=C:/Environment CA/roots.pem") || !slices.Contains(env, "GIT_SSL_NO_VERIFY=true") || !slices.Contains(env, "GIT_ALLOW_PROTOCOL=https") {
+				t.Fatal("应继承网络环境，仅明确限制本次 Git 协议")
+			}
+			for _, entry := range env {
+				if strings.HasPrefix(entry, "GIT_TRACE") || strings.HasPrefix(entry, "GIT_CURL_VERBOSE=") {
+					t.Fatal("网络子进程不能另行输出未经脱敏的认证跟踪")
+				}
+			}
+			credential := networkCredential{Username: "x-access-token", Token: "selected-secret"}
+			fill := client.authenticatedCommand(context.Background(), u, credential, "credential", "fill")
+			fill.Stdin = strings.NewReader("protocol=https\nhost=github.com\npath=team/project.git\n\n")
+			var diagnostics bytes.Buffer
+			fill.Stderr = &diagnostics
+			filled, err := fill.Output()
+			if err != nil || !strings.Contains(string(filled), "username=x-access-token") || !strings.Contains(string(filled), "password=selected-secret") || diagnostics.Len() != 0 {
+				t.Fatal("目标仓库只能使用本次 Token，不得调用已有凭据 helper")
+			}
+			headers := client.authenticatedCommand(context.Background(), u, credential, "config", "--get-urlmatch", "http.extraHeader", address)
+			if effective, err := headers.Output(); err != nil || strings.TrimSpace(string(effective)) != "" {
+				t.Fatal("目标仓库不能沿用旧 Authorization 请求头")
 			}
 			for _, arg := range command.Args {
 				if strings.Contains(arg, "proxy-secret") || strings.Contains(arg, "selected-secret") {
