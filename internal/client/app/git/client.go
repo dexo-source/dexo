@@ -42,17 +42,19 @@ func (e *ConflictError) Error() string {
 
 func (e *ConflictError) Unwrap() error { return e.Err }
 
-// CloneError 保留已脱敏的 Git stderr，供调用方记录诊断日志。
-type CloneError struct {
-	Stderr string
-	Err    error
+// CommandError 统一保留 Git 命令失败的操作、目录与脱敏诊断。
+type CommandError struct {
+	Operation string
+	Dir       string
+	Stderr    string
+	Err       error
 }
 
-func (e *CloneError) Error() string {
-	return fmt.Sprintf("克隆仓库失败，请检查网络、Token 的仓库读取权限和当前目录后重试: %v", e.Err)
+func (e *CommandError) Error() string {
+	return fmt.Sprintf("执行 git %s 失败: %v", e.Operation, e.Err)
 }
 
-func (e *CloneError) Unwrap() error { return e.Err }
+func (e *CommandError) Unwrap() error { return e.Err }
 
 func NewClient(dir string) *Client {
 	return &Client{dir: dir}
@@ -78,43 +80,17 @@ func (c *Client) Clone(ctx context.Context, input CloneInput) error {
 	if len(entries) != 0 {
 		return fmt.Errorf("克隆目录不为空，请在空目录中重试")
 	}
-	transportEnv, err := c.cloneHTTPConfig(ctx, input.URL)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return newCloneError(err, "", input)
-	}
-	command := c.authenticatedCommand(ctx, u, networkCredential{Username: input.Username, Token: input.Token},
+	command, err := c.networkCommand(ctx, u, networkCredential{Username: input.Username, Token: input.Token},
 		"clone", "--origin", "origin", "--no-recurse-submodules", "--template=", "--", input.URL, ".")
-	command.Env = append(command.Env, transportEnv...)
-	var stderr bytes.Buffer
-	command.Stderr = &stderr
-	_, err = command.Output()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
 	if err != nil {
-		return newCloneError(err, stderr.String(), input)
+		return err
 	}
-	return nil
+	_, err = c.execute(ctx, command, networkCredential{Username: input.Username, Token: input.Token})
+	return err
 }
 
-func newCloneError(err error, stderr string, input CloneInput) *CloneError {
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && stderr == "" {
-		stderr = string(exitErr.Stderr)
-	}
-	details := redactCloneDiagnostics(stderr, input.Username, input.Token)
-	// 错误链中同样只保留脱敏内容，避免调用方从 ExitError 读出凭据。
-	if exitErr != nil {
-		exitErr.Stderr = []byte(details)
-	}
-	return &CloneError{Stderr: details, Err: err}
-}
-
-// cloneHTTPConfig 仅继承目标 URL 的 HTTPS 传输设置，不加载账号或地址重写配置。
-func (c *Client) cloneHTTPConfig(ctx context.Context, address string) ([]string, error) {
+// httpTransportConfig 仅继承目标 URL 的 HTTPS 传输设置，不加载账号或地址重写配置。
+func (c *Client) httpTransportConfig(ctx context.Context, address string) ([]string, error) {
 	output, err := c.run(ctx, "config", "--null", "--get-urlmatch", "http", address)
 	var exitErr *exec.ExitError
 	if err != nil && !(errors.As(err, &exitErr) && exitErr.ExitCode() == 1) {
@@ -143,10 +119,13 @@ func (c *Client) cloneHTTPConfig(ctx context.Context, address string) ([]string,
 	return env, nil
 }
 
-func redactCloneDiagnostics(details, username, token string) string {
-	secrets := []string{
-		token, url.QueryEscape(token), url.PathEscape(token),
-		base64.StdEncoding.EncodeToString([]byte(username + ":" + token)),
+func redactGitDiagnostics(details, username, token string) string {
+	var secrets []string
+	if token != "" {
+		secrets = []string{
+			token, url.QueryEscape(token), url.PathEscape(token),
+			base64.StdEncoding.EncodeToString([]byte(username + ":" + token)),
+		}
 	}
 	// 先替换较长编码形式，防止明文 Token 是编码字符串的一部分。
 	slices.SortFunc(secrets, func(a, b string) int { return len(b) - len(a) })
@@ -487,21 +466,40 @@ func (c *Client) predicate(ctx context.Context, args ...string) (bool, error) {
 }
 
 func (c *Client) run(ctx context.Context, args ...string) (string, error) {
+	return c.execute(ctx, c.command(ctx, args...), networkCredential{})
+}
+
+func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
 	command := exec.CommandContext(ctx, "git", args...)
 	command.Dir = c.dir
 	command.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	return command
+}
+
+// execute 是所有 Git 子进程的执行入口；不记录参数、stdout 或环境中的凭据。
+func (c *Client) execute(ctx context.Context, command *exec.Cmd, credential networkCredential) (string, error) {
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
 	output, err := command.Output()
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
 	if err != nil {
-		// 不拼入参数或 stderr，避免远端 URL 中的凭据进入错误和日志。
+		details := redactGitDiagnostics(stderr.String(), credential.Username, credential.Token)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitErr.Stderr = []byte(details)
+		}
+		args := command.Args[1:]
 		index := 0
 		for index+2 < len(args) && args[index] == "-c" {
 			index += 2
 		}
-		operation := args[index]
-		return "", fmt.Errorf("执行 git %s 失败: %w", operation, err)
+		dir := c.dir
+		if absolute, pathErr := filepath.Abs(dir); pathErr == nil {
+			dir = absolute
+		}
+		return "", &CommandError{Operation: args[index], Dir: dir, Stderr: details, Err: err}
 	}
 	return string(output), nil
 }
@@ -579,20 +577,38 @@ const credentialHelper = `!f() {
 }; f`
 
 func (c *Client) remoteAddresses(ctx context.Context, remote string, push bool) ([]string, error) {
-	args := []string{"remote", "get-url"}
-	if push {
-		args = append(args, "--push", "--all")
-	}
-	args = append(args, "--", remote)
-	output, err := c.run(ctx, args...)
+	// 读取原始地址，避免在认证隔离之前被 insteadOf / pushInsteadOf 改写。
+	pattern := `^remote\.` + regexp.QuoteMeta(remote) + `\.(url|pushurl)$`
+	output, err := c.run(ctx, "config", "--null", "--get-regexp", pattern)
 	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return nil, errors.New("远端未配置仓库地址")
+		}
 		return nil, err
 	}
-	output = strings.TrimSuffix(output, "\n")
-	if output == "" {
+	var urls, pushURLs []string
+	for _, entry := range strings.Split(output, "\x00") {
+		key, value, ok := strings.Cut(entry, "\n")
+		if !ok {
+			continue
+		}
+		if strings.HasSuffix(key, ".pushurl") {
+			pushURLs = append(pushURLs, value)
+		} else {
+			urls = append(urls, value)
+		}
+	}
+	if push && len(pushURLs) > 0 {
+		urls = pushURLs
+	}
+	if len(urls) == 0 || slices.Contains(urls, "") {
 		return nil, errors.New("远端未配置仓库地址")
 	}
-	return strings.Split(output, "\n"), nil
+	if !push {
+		urls = urls[:1]
+	}
+	return urls, nil
 }
 
 // networkURL 的 nil 返回值表示本地路径，不使用或传递平台 Token。
@@ -656,21 +672,28 @@ func (c *Client) runNetwork(ctx context.Context, remote string, push bool, args 
 		default:
 			return "", errors.New("项目凭据的平台不受支持，请执行 dexo auth use 重新绑定")
 		}
-		command := c.authenticatedCommand(ctx, u, credential, commandArgs...)
-		part, err := command.Output()
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
+		command, err := c.networkCommand(ctx, u, credential, commandArgs...)
 		if err != nil {
-			operation := args[0]
-			if operation == "-c" {
-				operation = args[2]
-			}
-			return "", fmt.Errorf("执行 git %s 失败，请检查网络及项目绑定凭据的仓库权限: %w", operation, err)
+			return "", err
 		}
-		output.Write(part)
+		part, err := c.execute(ctx, command, credential)
+		if err != nil {
+			return "", err
+		}
+		output.WriteString(part)
 	}
 	return output.String(), nil
+}
+
+// networkCommand 让 clone、fetch、push 等 HTTPS 操作使用同一套传输配置。
+func (c *Client) networkCommand(ctx context.Context, u *url.URL, credential networkCredential, args ...string) (*exec.Cmd, error) {
+	transportEnv, err := c.httpTransportConfig(ctx, u.String())
+	if err != nil {
+		return nil, err
+	}
+	command := c.authenticatedCommand(ctx, u, credential, args...)
+	command.Env = append(command.Env, transportEnv...)
+	return command, nil
 }
 
 func (c *Client) projectCredential(ctx context.Context) (_ *model.Credential, err error) {
@@ -697,8 +720,8 @@ func (c *Client) authenticatedCommand(ctx context.Context, u *url.URL, credentia
 		"-c", "http.extraHeader=", "-c", "http." + u.String() + ".extraHeader=",
 		"-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
 	}
-	command := exec.CommandContext(ctx, "git", append(options, args...)...)
-	command.Dir = c.dir
+	command := c.command(ctx, append(options, args...)...)
+	command.Env = nil
 	for _, entry := range os.Environ() {
 		if !strings.HasPrefix(entry, "GIT_") && !strings.HasPrefix(entry, "DEXO_GIT_") {
 			command.Env = append(command.Env, entry)

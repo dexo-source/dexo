@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	gitapp "dexo/internal/client/app/git"
 	"dexo/internal/client/logx"
 
 	"charm.land/huh/v2"
@@ -41,6 +42,11 @@ func Execute(ctx context.Context, args []string) (err error) {
 		return fmt.Errorf("初始化日志失败: %w", err)
 	}
 	defer func() {
+		var commandErr *gitapp.CommandError
+		if ctx.Err() == nil && errors.As(err, &commandErr) {
+			logger.ErrorContext(ctx, "Git 命令执行失败", "module", "git", "project_dir", commandErr.Dir,
+				"operation", commandErr.Operation, "error", commandErr.Err, "git_stderr", commandErr.Stderr)
+		}
 		if closeErr := closer.Close(); closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("关闭日志失败: %w", closeErr))
 		}

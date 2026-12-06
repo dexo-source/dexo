@@ -89,11 +89,6 @@ func NewInitCommand(logger *slog.Logger) *cobra.Command {
 				repository, err = createInitRepository(cmd, storage, credential, projectDir)
 			}
 			if err != nil {
-				var cloneErr *gitapp.CloneError
-				if errors.As(err, &cloneErr) {
-					logger.ErrorContext(cmd.Context(), "仓库克隆失败", "project_dir", projectDir,
-						"error", cloneErr.Err, "git_stderr", cloneErr.Stderr)
-				}
 				return err
 			}
 			logger.InfoContext(cmd.Context(), "仓库克隆完成", "project_dir", projectDir,

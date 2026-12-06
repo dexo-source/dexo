@@ -36,16 +36,16 @@ func TestCloneFailureDiagnostics(t *testing.T) {
 			err := NewClient(t.TempDir()).Clone(context.Background(), CloneInput{
 				URL: "https://github.com/acme/demo.git", Username: "x-access-token", Token: token,
 			})
-			var cloneErr *CloneError
+			var commandErr *CommandError
 			var exitErr *exec.ExitError
-			if !errors.As(err, &cloneErr) || !errors.As(err, &exitErr) || exitErr.ExitCode() != 128 {
+			if !errors.As(err, &commandErr) || commandErr.Operation != "clone" || !errors.As(err, &exitErr) || exitErr.ExitCode() != 128 {
 				t.Fatalf("应保留克隆错误及退出码: %v", err)
 			}
-			if !strings.Contains(cloneErr.Stderr, tc.want) {
-				t.Fatalf("应保留脱敏后的 Git 诊断: %q", cloneErr.Stderr)
+			if !strings.Contains(commandErr.Stderr, tc.want) {
+				t.Fatalf("应保留脱敏后的 Git 诊断: %q", commandErr.Stderr)
 			}
 			for _, secret := range []string{token, url.QueryEscape(token), url.PathEscape(token), basic, "other:password", "another-secret"} {
-				if strings.Contains(cloneErr.Stderr+string(exitErr.Stderr)+err.Error(), secret) {
+				if strings.Contains(commandErr.Stderr+string(exitErr.Stderr)+err.Error(), secret) {
 					t.Fatal("诊断及错误链中不能保留认证信息")
 				}
 			}
@@ -58,8 +58,8 @@ func TestCloneStartFailure(t *testing.T) {
 	err := NewClient(t.TempDir()).Clone(context.Background(), CloneInput{
 		URL: "https://github.com/acme/demo.git", Username: "x-access-token", Token: "selected-secret",
 	})
-	var cloneErr *CloneError
-	if !errors.As(err, &cloneErr) || !errors.Is(err, exec.ErrNotFound) {
+	var commandErr *CommandError
+	if !errors.As(err, &commandErr) || !errors.Is(err, exec.ErrNotFound) {
 		t.Fatalf("Git 未安装时也应保留底层启动错误: %v", err)
 	}
 }
@@ -70,9 +70,78 @@ func TestCloneCanceled(t *testing.T) {
 	err := NewClient(t.TempDir()).Clone(ctx, CloneInput{
 		URL: "https://github.com/acme/demo.git", Username: "x-access-token", Token: "selected-secret",
 	})
-	var cloneErr *CloneError
-	if !errors.Is(err, context.Canceled) || errors.As(err, &cloneErr) {
+	var commandErr *CommandError
+	if !errors.Is(err, context.Canceled) || errors.As(err, &commandErr) {
 		t.Fatalf("取消不能变成克隆失败日志: %v", err)
+	}
+}
+
+func TestGitCommandError(t *testing.T) {
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	dir := t.TempDir()
+	testGit(t, dir, "init", "--quiet")
+	client := NewClient(dir)
+	_, err := client.run(context.Background(), "-c", "color.ui=false", "rev-parse", "--verify", "refs/heads/missing")
+	var commandErr *CommandError
+	var exitErr *exec.ExitError
+	if !errors.As(err, &commandErr) || !errors.As(err, &exitErr) || commandErr.Operation != "rev-parse" || commandErr.Dir != dir || commandErr.Stderr == "" {
+		t.Fatalf("本地命令应返回包含目录、操作和诊断的统一错误: %v", err)
+	}
+	if string(exitErr.Stderr) != commandErr.Stderr {
+		t.Fatal("诊断和底层错误链中的 stderr 应保持一致")
+	}
+	if exists, err := client.RefExists(context.Background(), "refs/heads/missing"); err != nil || exists {
+		t.Fatalf("条件查询的退出码 1 应继续解释为不存在: %v / %v", exists, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = client.run(ctx, "status")
+	if !errors.Is(err, context.Canceled) || errors.As(err, &commandErr) {
+		t.Fatalf("取消操作不能变成 Git 执行错误: %v", err)
+	}
+}
+
+func TestRemoteAddressesIgnoreSSHRewrites(t *testing.T) {
+	for _, remote := range []string{"origin", "team.backup"} {
+		t.Run(remote, func(t *testing.T) {
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+			global := filepath.Join(t.TempDir(), "gitconfig")
+			if err := os.WriteFile(global, []byte("[url \"git@github.com:\"]\n insteadOf = https://github.com/\n pushInsteadOf = https://github.com/\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GIT_CONFIG_GLOBAL", global)
+			dir := t.TempDir()
+			testGit(t, dir, "init", "--quiet")
+			const first = "https://github.com/team/first.git"
+			const second = "https://github.com/team/second.git"
+			testGit(t, dir, "remote", "add", remote, first)
+			testGit(t, dir, "config", "--add", "remote."+remote+".url", second)
+			if !strings.HasPrefix(testGit(t, dir, "remote", "get-url", remote), "git@") {
+				t.Fatal("测试应覆盖真实的 HTTPS 到 SSH 地址重写")
+			}
+			client := NewClient(dir)
+			for _, tc := range []struct {
+				push bool
+				want []string
+			}{
+				{false, []string{first}},
+				{true, []string{first, second}},
+			} {
+				if got, err := client.remoteAddresses(context.Background(), remote, tc.push); err != nil || !slices.Equal(got, tc.want) {
+					t.Fatalf("应使用原始 HTTPS 地址并保留 fetch/push 选择规则: %v / %v", got, err)
+				}
+			}
+			const pushURL = "https://github.com/team/publish.git"
+			testGit(t, dir, "config", "--add", "remote."+remote+".pushurl", pushURL)
+			testGit(t, dir, "config", "--add", "remote."+remote+".pushurl", second)
+			if got, err := client.remoteAddresses(context.Background(), remote, true); err != nil || !slices.Equal(got, []string{pushURL, second}) {
+				t.Fatalf("显式 pushurl 应优先于 url: %v / %v", got, err)
+			}
+			if _, err := client.remoteAddresses(context.Background(), "missing", false); err == nil {
+				t.Fatal("未配置远端时应明确报错")
+			}
+		})
 	}
 }
 
@@ -112,9 +181,15 @@ func TestAuthenticatedNetworkCommands(t *testing.T) {
 			}
 			t.Setenv("DEXO_TEST_SOURCE", (&url.URL{Scheme: "file", Path: f.remote}).String())
 			t.Setenv("DEXO_TEST_REMOTE", remoteURL)
+			globalConfig := filepath.Join(t.TempDir(), "gitconfig")
+			if err := os.WriteFile(globalConfig, []byte("[http]\nsslBackend = openssl\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GIT_CONFIG_GLOBAL", globalConfig)
 			installNetworkTestGit(t, `
 [ "$DEXO_GIT_TOKEN" = selected-secret ] || exit 81
 [ "$DEXO_GIT_PATH" = team/project.git ] || exit 82
+[ "$("$DEXO_TEST_GIT" config --get http.sslBackend)" = openssl ] || exit 84
 for arg do
     case "$arg" in *selected-secret*) exit 83 ;; esac
 done
@@ -133,7 +208,10 @@ exec "$DEXO_TEST_GIT" -c "url.$DEXO_TEST_SOURCE.insteadOf=$DEXO_TEST_REMOTE" -c 
 				{"push", "--no-force", "--no-mirror", "--no-follow-tags", "--recurse-submodules=no", "--", remoteURL, "refs/heads/dev:refs/heads/dev"},
 			}
 			for _, args := range commands {
-				command := client.authenticatedCommand(context.Background(), u, credential, args...)
+				command, err := client.networkCommand(context.Background(), u, credential, args...)
+				if err != nil {
+					t.Fatal(err)
+				}
 				if output, err := command.CombinedOutput(); err != nil {
 					t.Fatalf("git %s 认证传递失败: %v / %s", args[0], err, output)
 				}
@@ -268,7 +346,7 @@ func TestCloneCredentialHelper(t *testing.T) {
 	}
 }
 
-func TestCloneHTTPConfig(t *testing.T) {
+func TestNetworkHTTPConfig(t *testing.T) {
 	for _, name := range []string{"no_config", "url_scoped_transport", "invalid_config"} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -303,7 +381,8 @@ func TestCloneHTTPConfig(t *testing.T) {
 			t.Setenv("GIT_SSL_NO_VERIFY", "true")
 			const address = "https://github.com/team/project.git"
 			client := NewClient(t.TempDir())
-			env, err := client.cloneHTTPConfig(context.Background(), address)
+			u, _ := url.Parse(address)
+			command, err := client.networkCommand(context.Background(), u, networkCredential{Username: "x-access-token", Token: "selected-secret"}, "config", "--null", "--list")
 			if name == "invalid_config" {
 				if err == nil {
 					t.Fatal("配置损坏时应报错，不能静默换用其他 TLS 设置")
@@ -313,12 +392,9 @@ func TestCloneHTTPConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			u, _ := url.Parse(address)
-			command := client.authenticatedCommand(context.Background(), u, networkCredential{Username: "x-access-token", Token: "selected-secret"}, "config", "--null", "--list")
-			command.Env = append(command.Env, env...)
 			output, err := command.Output()
 			if err != nil {
-				t.Fatalf("应能读取 clone 子进程的有效配置: %v", err)
+				t.Fatalf("应能读取网络操作子进程的有效配置: %v", err)
 			}
 			settings := map[string]string{}
 			for _, entry := range strings.Split(string(output), "\x00") {
@@ -327,7 +403,7 @@ func TestCloneHTTPConfig(t *testing.T) {
 				}
 			}
 			if name == "url_scoped_transport" && (settings["http.sslbackend"] != "openssl" || settings["http.sslcainfo"] != "C:/Test CA/roots.pem" || settings["http.proxy"] != "http://proxy-user:proxy-secret@proxy.example:8080") {
-				t.Fatal("clone 应继承目标 URL 的 SSL 后端、CA 和代理配置")
+				t.Fatal("网络操作应继承目标 URL 的 SSL 后端、CA 和代理配置")
 			}
 			if name == "no_config" && settings["http.sslbackend"] != "" {
 				t.Fatal("未配置时应保持 Git 默认后端")

@@ -155,7 +155,7 @@ dexo init
 
 克隆已有仓库不会自动提交或推送生成的配置。
 
-clone 会按目标 URL 继承本机 Git 的 SSL 后端、CA、代理及已有的 schannel 吊销检查设置，仅用于本次 Git 子进程。账号仍使用所选 Token，继续隔离旧凭据和 SSH 地址重写；证书校验保持开启，用户 Git 配置文件不会被改写。此传输配置兼容处理目前仅用于 clone。
+HTTPS Git 网络操作（clone、fetch、push 等）会按目标 URL 继承本机 Git 的 SSL 后端、CA、代理及已有的 schannel 吊销检查设置，仅用于本次 Git 子进程。账号仍使用所选或绑定的 Token，继续隔离旧凭据和 SSH 地址重写；证书校验保持开启，用户 Git 配置文件不会被改写。
 
 ### 接入已有本地项目
 
@@ -301,7 +301,9 @@ dexo -d git sync
 
 项目内 Git 日志带有 `project_dir` 字段。终端动效目前用于 init、submit、promote；调试模式或输出重定向时使用普通文本。按 Ctrl+C 会显示“操作终止”，关闭资源后以状态码 130 退出。
 
-init 克隆失败时会记录 ERROR 日志，`error` 保留 Git 进程错误，`git_stderr` 记录脱敏后的 Git 诊断输出，便于排查认证、网络及 Windows 环境问题。写入前会隐藏本次 Token 的明文、常见编码形式、URL 用户信息及 Authorization 头；无需开启 `--debug` 即可记录。
+所有 Git 子进程统一创建和执行，本地命令与 HTTPS 网络命令统一返回包含操作、目录、脱敏 stderr 的错误。CLI 顶层对最终返回的 Git 执行失败统一记录一条 ERROR 日志：`operation` 标识操作，`project_dir` 标识执行目录，`error` 保留进程错误，`git_stderr` 记录诊断；内部条件查询中的正常“未找到”和 Ctrl+C 中断不会单独记录 ERROR。
+
+写入前会隐藏本次 Token 的明文、常见编码形式、URL 用户信息及 Authorization 头；不记录命令参数、stdout 或环境中的凭据，无需开启 `--debug` 即可查看失败诊断。远端读取使用配置中的原始地址，避免全局 HTTPS → SSH 重写影响 Token 认证。每次命令按需读取配置和凭据，不缓存、不记录执行进度；初始化中已完成的提交和推送结果继续保留。
 
 ## 目录结构
 
