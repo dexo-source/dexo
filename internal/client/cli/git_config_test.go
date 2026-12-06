@@ -44,6 +44,31 @@ func executeGitConfigCommand(t *testing.T, args []string, input string) (output,
 	return out.String(), diag.String(), err
 }
 
+func TestGitCommandUsesNestedRepository(t *testing.T) {
+	parent, remote := newCLIStartRepository(t, "integration")
+	parentBefore := cliTestGit(t, parent, "show-ref")
+	// 父项目配置不可用时，也不能影响独立嵌套仓库。
+	writeCLIProjectConfig(t, parent, "invalid: [\n")
+	nested := filepath.Join(parent, "nested")
+	cliTestGit(t, parent, "clone", remote, nested)
+	writeCLIProjectConfig(t, nested, "git:\n  branches:\n    dev: integration\n")
+	subdir := filepath.Join(nested, "src")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(subdir)
+	output, diagnostics, err := executeGitConfigCommand(t, []string{"git", "start", "login", "--type", "feature"}, "")
+	if err != nil {
+		t.Fatalf("应使用最近的嵌套仓库及其配置: %v / %s", err, diagnostics)
+	}
+	if !strings.Contains(output, "基于 integration") || cliTestGit(t, nested, "branch", "--show-current") != "feat/login" {
+		t.Fatalf("应在嵌套仓库创建功能分支: %s", output)
+	}
+	if cliTestGit(t, parent, "show-ref") != parentBefore {
+		t.Fatal("不能修改父仓库的分支")
+	}
+}
+
 func TestGitCommandsUseProjectConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

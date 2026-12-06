@@ -234,6 +234,7 @@ func TestInitExistingLocalRepository(t *testing.T) {
 }
 
 func TestInitExistingRepositorySubdirectory(t *testing.T) {
+	t.Setenv("TERM", "dumb")
 	dir, _ := newCLIStartRepository(t, "main")
 	nested := filepath.Join(dir, "nested")
 	if err := os.Mkdir(nested, 0700); err != nil {
@@ -242,13 +243,46 @@ func TestInitExistingRepositorySubdirectory(t *testing.T) {
 	t.Chdir(nested)
 	cmd := NewInitCommand(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	cmd.SetContext(context.Background())
+	if existing, err := existingInitRepository(cmd, nested); err != nil || existing {
+		t.Fatalf("空子目录不能复用父目录仓库，应进入仓库准备流程: %v / %v", existing, err)
+	}
+	cliTestGit(t, nested, "init")
+	cmd.SetIn(iotest.OneByteReader(strings.NewReader("1\n")))
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
-	err := cmd.RunE(cmd, nil)
-	if err == nil || !strings.Contains(err.Error(), "根目录") {
-		t.Fatalf("子目录应提示切换到根目录: %v", err)
+	if err := cmd.RunE(cmd, nil); err != nil {
+		t.Fatalf("应允许在子目录初始化项目: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(nested, config.FileName)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("不能在子目录生成配置")
+	if cfg, err := config.Load(nested); err != nil || *cfg != config.Default() {
+		t.Fatalf("应在当前目录生成默认配置: %+v / %v", cfg, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, config.FileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("不能在父仓库根目录生成配置")
+	}
+}
+
+func TestInitExistingWorktree(t *testing.T) {
+	t.Setenv("TERM", "dumb")
+	parent, _ := newCLIStartRepository(t, "main")
+	worktree := filepath.Join(parent, "nested-worktree")
+	cliTestGit(t, parent, "worktree", "add", "-b", "worktree-test", worktree)
+	info, err := os.Stat(filepath.Join(worktree, ".git"))
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("worktree 的 .git 应为文件: %v", err)
+	}
+	t.Chdir(worktree)
+	cmd := NewInitCommand(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	cmd.SetContext(context.Background())
+	cmd.SetIn(iotest.OneByteReader(strings.NewReader("1\n")))
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	if err := cmd.RunE(cmd, nil); err != nil {
+		t.Fatalf("应复用 .git 为文件的仓库: %v", err)
+	}
+	if cfg, err := config.Load(worktree); err != nil || *cfg != config.Default() {
+		t.Fatalf("应在当前 worktree 生成配置: %+v / %v", cfg, err)
+	}
+	if _, err := os.Stat(filepath.Join(parent, config.FileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("不能在父仓库生成配置")
 	}
 }

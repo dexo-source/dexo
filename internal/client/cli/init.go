@@ -167,26 +167,17 @@ func finishNewInitProject(cmd *cobra.Command, logger *slog.Logger, manager *auth
 }
 
 func existingInitRepository(cmd *cobra.Command, projectDir string) (bool, error) {
-	root, err := gitapp.NewClient(projectDir).RepositoryRoot(cmd.Context())
+	if _, err := os.Lstat(filepath.Join(projectDir, ".git")); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("检查当前 Git 仓库失败: %w", err)
+	}
+	_, err := gitapp.NewClient(projectDir).RepositoryRoot(cmd.Context())
 	if cmd.Context().Err() != nil {
 		return false, cmd.Context().Err()
 	}
 	if err != nil {
-		if _, statErr := os.Lstat(filepath.Join(projectDir, ".git")); statErr == nil {
-			return false, fmt.Errorf("当前 Git 仓库不可用，请检查后重试: %w", err)
-		}
-		return false, nil
-	}
-	currentInfo, err := os.Stat(projectDir)
-	if err != nil {
-		return false, err
-	}
-	rootInfo, err := os.Stat(root)
-	if err != nil {
-		return false, err
-	}
-	if !os.SameFile(currentInfo, rootInfo) {
-		return false, fmt.Errorf("请切换到 Git 仓库根目录 %q 后执行 dexo init", root)
+		return false, fmt.Errorf("当前 Git 仓库不可用，请检查后重试: %w", err)
 	}
 	return true, nil
 }

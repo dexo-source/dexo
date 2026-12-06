@@ -78,17 +78,9 @@ func NewGitSubmitCommand(logger *slog.Logger) *cobra.Command {
 				}
 			}
 			if (staged || len(input.Files) > 0) && !cmd.Flags().Changed("message") {
-				form := huh.NewForm(huh.NewGroup(
-					huh.NewInput().Title("提交说明").Placeholder("例如 fix: repair login").
-						Validate(func(value string) error {
-							if strings.TrimSpace(value) == "" {
-								return errors.New("提交说明不能为空")
-							}
-							return nil
-						}).Value(&input.Message),
-				)).WithInput(cmd.InOrStdin()).WithOutput(cmd.ErrOrStderr())
-				if err := form.RunWithContext(cmd.Context()); err != nil {
-					return fmt.Errorf("输入提交说明中断: %w", err)
+				input.Message, err = promptSubmitMessage(cmd, hotfix)
+				if err != nil {
+					return err
 				}
 			}
 			title := "正在提交并集成到开发分支…"
@@ -110,12 +102,66 @@ func NewGitSubmitCommand(logger *slog.Logger) *cobra.Command {
 			return err
 		},
 	}
-	command.Flags().StringVarP(&input.Message, "message", "m", "", "本地提交说明；创建提交时不传则交互输入")
+	command.Flags().StringVarP(&input.Message, "message", "m", "", "完整提交消息；不传则交互填写类型、Header、Body 和 Footer")
 	command.Flags().String("workflow", "local-feature", "Git 工作流名称，覆盖 dexo.yaml")
 	command.Flags().StringVar(&config.Remote, "remote", "origin", "远端名称")
 	command.Flags().StringVar(&config.LocalDevBranch, "local-dev", "dev", "本地开发分支名称")
 	command.Flags().StringVar(&config.RemoteDevBranch, "remote-dev", "dev", "远端开发分支名称")
 	return command
+}
+
+// promptSubmitMessage 分步输入必填 Header 和可选 Body、Footer。
+func promptSubmitMessage(cmd *cobra.Command, hotfix bool) (string, error) {
+	if err := cmd.Context().Err(); err != nil {
+		return "", err
+	}
+	kind := "feat"
+	if hotfix {
+		kind = "fix"
+	}
+	var description, body, footer string
+	form := huh.NewForm(
+		huh.NewGroup(huh.NewSelect[string]().Title("选择提交类型").Options(
+			huh.NewOption("feat：新增功能", "feat"),
+			huh.NewOption("fix：修复问题", "fix"),
+			huh.NewOption("docs：文档变更", "docs"),
+			huh.NewOption("style：格式调整", "style"),
+			huh.NewOption("refactor：代码重构", "refactor"),
+			huh.NewOption("perf：性能优化", "perf"),
+			huh.NewOption("test：测试变更", "test"),
+			huh.NewOption("build：构建或依赖变更", "build"),
+			huh.NewOption("ci：持续集成配置", "ci"),
+			huh.NewOption("chore：其他维护", "chore"),
+			huh.NewOption("revert：回退相关变更", "revert"),
+		).Value(&kind)),
+		huh.NewGroup(huh.NewInput().Title("Header 提交说明（必填）").Placeholder("例如 支持用户登录").
+			Description("只填写简短描述，类型前缀会自动添加。").
+			Validate(func(value string) error {
+				if strings.TrimSpace(value) == "" {
+					return errors.New("提交说明不能为空")
+				}
+				if strings.ContainsAny(value, "\r\n") {
+					return errors.New("提交说明请使用单行描述")
+				}
+				return nil
+			}).Value(&description)),
+		huh.NewGroup(huh.NewText().Title("Body（可选）").Placeholder("说明修改原因、实现方式或影响范围").
+			Description("留空可跳过；Enter 继续，Ctrl+J 换行，Ctrl+E 打开编辑器。").
+			Lines(4).CharLimit(0).Value(&body)),
+		huh.NewGroup(huh.NewText().Title("Footer（可选）").Placeholder("例如 Closes #123 或 BREAKING CHANGE: 变更说明").
+			Description("留空可跳过；Enter 提交，Ctrl+J 换行，Ctrl+E 打开编辑器。").
+			Lines(3).CharLimit(0).Value(&footer)),
+	).WithInput(cmd.InOrStdin()).WithOutput(cmd.ErrOrStderr())
+	if err := form.RunWithContext(cmd.Context()); err != nil {
+		return "", fmt.Errorf("输入提交消息中断: %w", err)
+	}
+	parts := []string{kind + ": " + strings.TrimSpace(description)}
+	for _, section := range []string{body, footer} {
+		if section = strings.TrimSpace(section); section != "" {
+			parts = append(parts, section)
+		}
+	}
+	return strings.Join(parts, "\n\n"), nil
 }
 
 func printGitSubmitFailure(cmd *cobra.Command, result *gitapp.SubmitResult, err error) error {

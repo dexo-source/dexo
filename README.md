@@ -106,7 +106,7 @@ dexo init
 
 ### 接入已有本地项目
 
-在已有 Git 仓库的根目录执行 `dexo init`。有效配置会直接复用；没有配置时生成默认配置；无效配置会报错并保留原文件。
+在已有 Git 仓库的项目目录执行 `dexo init`。有效配置会直接复用；没有配置时生成默认配置；无效配置会报错并保留原文件。
 
 随后根据团队实际情况修改配置，并绑定凭据：
 
@@ -116,7 +116,7 @@ dexo auth use work
 
 确认远端、主干、开发分支及其上游关系正确后，将 `dexo.yaml` 提交到团队共享分支，确保参与工作流的分支使用一致的项目配置。此流程不会自动提交、同步或推送已有项目的业务代码。
 
-在 Git 子目录执行 init 会提示切换到根目录；非空且尚未初始化 Git 的目录，需要先自行准备 Git 仓库。
+`dexo init` 始终使用当前目录，只复用当前目录自身的 Git 仓库，不复用父目录仓库。空目录进入克隆或创建仓库流程，支持嵌套项目；非空且尚未初始化 Git 的目录，需要先自行准备 Git 仓库。
 
 ## 项目配置
 
@@ -153,6 +153,24 @@ dexo git
 | `dexo git finish` | 根据 `feat/`、`hotfix/` 前缀执行对应完成流程 |
 | `dexo git promote` | 将 dev 整体合入 main 并推送，成功后停留在 main |
 
+### 提交消息
+
+创建本地提交时，`submit` 会依次询问提交类型、Header 描述、Body 和 Footer，生成 [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) 格式的消息：
+
+```text
+fix: 修复登录超时
+
+调整重试逻辑，避免重复请求。
+
+Closes #123
+```
+
+- 类型提供 `feat`、`fix`、`docs`、`style`、`refactor`、`perf`、`test`、`build`、`ci`、`chore`、`revert` 等常见选项。功能分支默认选中 `feat`，hotfix 默认选中 `fix`，均可修改。
+- Header 描述必填，只需输入简短描述，类型前缀会自动拼接。
+- Body 和 Footer 可留空。非空部分之间自动空一行；终端中按 Enter 继续或提交，Ctrl+J 换行，Ctrl+E 打开外部编辑器。
+- 使用 `-m` 时，直接提供完整消息，跳过消息表单；可自行包含 scope、破坏性变更标记、正文和 Footer。
+- 功能分支没有工作区修改、仅集成已有提交时，不会询问新消息。
+
 ### 功能开发
 
 ```bash
@@ -172,7 +190,7 @@ dexo git promote
 ```
 
 - `start` 获取远端 dev，准备本地 dev，从它创建 `feat/login`。
-- `submit` 已有暂存内容时使用已有选择；暂存区为空且有修改时，可选择全部或多选文件，再输入提交说明（也可用 `-m` 提供）。
+- `submit` 已有暂存内容时使用已有选择；暂存区为空且有修改时，可选择全部或多选文件，再填写提交消息（也可用 `-m` 提供完整消息）。
 - 创建本地 commit 后，Submit 同步 dev、rebase 功能提交、快进合入 dev 并推送，然后返回功能分支。未选中的剩余修改会自动 stash，成功后恢复，不清理用户原有的其他 stash。
 - 功能分支本身不推送到远端。
 - `finish` 只集成已有提交，不自动选择文件或创建 commit。工作区需要干净，成功后停留在 dev，可用 `--delete-branch=false` 明确保留功能分支。
