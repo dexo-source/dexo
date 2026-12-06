@@ -35,6 +35,18 @@ go install ./cmd/dexo
 
 将安装目录加入 `PATH` 后，即可直接使用下文的 `dexo` 命令。安装目录由 `GOBIN` 决定，未设置时默认为 `GOPATH/bin`。
 
+一次构建用于 GitHub Release 的多平台发布包：
+
+```bash
+bash scripts/build-release.sh v0.1.0
+```
+
+脚本需要 Bash、Go、tar、zip，以及 shasum 或 sha256sum。可从任意目录通过脚本路径调用；不传版本号时使用 `dev`。版本号用于发布包命名，暂不写入程序版本信息。
+
+产物位于 `dist/v0.1.0/`，覆盖 macOS（darwin）、Linux、Windows 的 amd64 和 arm64，共六个包。macOS 和 Linux 使用 `.tar.gz`，Windows 使用 `.zip`，每个包包含可执行文件和 README，另生成 `checksums.txt`。全部构建成功后才输出产物，重复构建会覆盖同版本的同名文件。
+
+将六个压缩包和 `checksums.txt` 上传到 GitHub Release 的 Assets 即可。构建关闭 CGO，无需交叉 C 编译器；使用者仍需自行安装 Git。在下载目录可执行 `shasum -a 256 -c checksums.txt` 或 `sha256sum -c checksums.txt` 校验文件。
+
 创建提交前，请配置 Git 身份：
 
 ```bash
