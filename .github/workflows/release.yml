@@ -1,15 +1,17 @@
-name: Release draft
+name: Release
 
 on:
   push:
     tags:
       - 'v*'
+  release:
+    types: [published]
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.release.tag_name || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -24,6 +26,7 @@ jobs:
       - name: Check out tagged source
         uses: actions/checkout@v6
         with:
+          ref: refs/tags/${{ github.event.release.tag_name || github.ref_name }}
           persist-credentials: false
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -40,13 +43,14 @@ jobs:
       run:
         shell: bash
     env:
-      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
       CGO_ENABLED: '0'
 
     steps:
       - name: Check out tagged source
         uses: actions/checkout@v6
         with:
+          ref: refs/tags/${{ github.event.release.tag_name || github.ref_name }}
           persist-credentials: false
 
       - name: Validate version tag
@@ -76,13 +80,35 @@ jobs:
       - name: Build release packages
         run: bash scripts/build-release.sh "$RELEASE_TAG"
 
-      - name: Create or update release draft
+      - name: Upload release packages
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          RELEASE_EVENT: ${{ github.event_name }}
         run: |
           assets=("dist/$RELEASE_TAG/"*.tar.gz "dist/$RELEASE_TAG/"*.zip "dist/$RELEASE_TAG/checksums.txt")
+          if [[ $RELEASE_EVENT == release ]]; then
+            existing=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+            present=0
+            for asset in "${assets[@]}"; do
+              if [[ $'\n'$existing$'\n' == *$'\n'"${asset##*/}"$'\n'* ]]; then
+                present=$((present + 1))
+              fi
+            done
+            if [[ $present == ${#assets[@]} ]]; then
+              echo '该 Release 的构建附件已齐全，保留原附件。' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [[ $present != 0 ]]; then
+              echo '::error::已有构建附件不完整，请检查并清理该版本的构建附件后重跑，避免混用不同构建的压缩包和校验文件。'
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" "${assets[@]}"
+            url=$(gh release view "$RELEASE_TAG" --json url --jq '.url')
+            printf 'Release 二进制附件已上传：%s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
             if [[ $draft != true ]]; then
               echo '::error::该版本已经发布，不能覆盖。请使用新的版本 Tag。'
