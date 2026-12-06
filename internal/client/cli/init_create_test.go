@@ -238,6 +238,7 @@ func installInitCreateGit(t *testing.T, script string) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\n"+`
 case "$*" in
+    "config --null --get-urlmatch http "*) exit 1 ;;
     *"var GIT_AUTHOR_IDENT"*|*"var GIT_COMMITTER_IDENT"*)
         [ "$DEXO_TEST_IDENTITY_FAILURE" = 1 ] && exit 128
         printf 'Dexo Test <dexo@example.invalid> 0 +0000\n'

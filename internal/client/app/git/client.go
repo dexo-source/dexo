@@ -78,8 +78,16 @@ func (c *Client) Clone(ctx context.Context, input CloneInput) error {
 	if len(entries) != 0 {
 		return fmt.Errorf("克隆目录不为空，请在空目录中重试")
 	}
+	transportEnv, err := c.cloneHTTPConfig(ctx, input.URL)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return newCloneError(err, "", input)
+	}
 	command := c.authenticatedCommand(ctx, u, networkCredential{Username: input.Username, Token: input.Token},
 		"clone", "--origin", "origin", "--no-recurse-submodules", "--template=", "--", input.URL, ".")
+	command.Env = append(command.Env, transportEnv...)
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
 	_, err = command.Output()
@@ -87,15 +95,52 @@ func (c *Client) Clone(ctx context.Context, input CloneInput) error {
 		return ctx.Err()
 	}
 	if err != nil {
-		details := redactCloneDiagnostics(stderr.String(), input.Username, input.Token)
-		// 错误链中同样只保留脱敏内容，避免调用方从 ExitError 读出凭据。
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			exitErr.Stderr = []byte(details)
-		}
-		return &CloneError{Stderr: details, Err: err}
+		return newCloneError(err, stderr.String(), input)
 	}
 	return nil
+}
+
+func newCloneError(err error, stderr string, input CloneInput) *CloneError {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && stderr == "" {
+		stderr = string(exitErr.Stderr)
+	}
+	details := redactCloneDiagnostics(stderr, input.Username, input.Token)
+	// 错误链中同样只保留脱敏内容，避免调用方从 ExitError 读出凭据。
+	if exitErr != nil {
+		exitErr.Stderr = []byte(details)
+	}
+	return &CloneError{Stderr: details, Err: err}
+}
+
+// cloneHTTPConfig 仅继承目标 URL 的 HTTPS 传输设置，不加载账号或地址重写配置。
+func (c *Client) cloneHTTPConfig(ctx context.Context, address string) ([]string, error) {
+	output, err := c.run(ctx, "config", "--null", "--get-urlmatch", "http", address)
+	var exitErr *exec.ExitError
+	if err != nil && !(errors.As(err, &exitErr) && exitErr.ExitCode() == 1) {
+		return nil, fmt.Errorf("读取 Git HTTPS 配置失败: %w", err)
+	}
+	var env []string
+	count := 0
+	for _, entry := range strings.Split(output, "\x00") {
+		key, value, ok := strings.Cut(entry, "\n")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "http.sslbackend", "http.sslcainfo", "http.sslcapath", "http.sslversion", "http.sslcipherlist",
+			"http.schannelcheckrevoke", "http.schannelusesslcainfo", "http.proxy", "http.proxyauthmethod":
+			env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", count, key), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", count, value))
+			count++
+		}
+	}
+	env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(count))
+	for _, key := range []string{"GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_SSL_VERSION", "GIT_SSL_CIPHER_LIST"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env, nil
 }
 
 func redactCloneDiagnostics(details, username, token string) string {
@@ -111,7 +156,7 @@ func redactCloneDiagnostics(details, username, token string) string {
 		}
 	}
 	// 同时隐藏 URL 中的用户信息及完整 Authorization 头。
-	details = regexp.MustCompile(`(?i)(https?://)[^\s/]+@`).ReplaceAllString(details, "${1}[REDACTED]@")
+	details = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^\s/]+@`).ReplaceAllString(details, "${1}[REDACTED]@")
 	details = regexp.MustCompile(`(?im)(authorization[\t ]*:[\t ]*)[^\r\n]*`).ReplaceAllString(details, "${1}[REDACTED]")
 	return strings.TrimSpace(details)
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -22,11 +23,12 @@ func TestCloneFailureDiagnostics(t *testing.T) {
 		{"path_encoded_token", "fatal: helper failed: " + url.PathEscape(token), "helper failed: [REDACTED]"},
 		{"basic_value", "fatal: helper failed: " + basic, "helper failed: [REDACTED]"},
 		{"url_credentials", "fatal: unable to access https://other:password@github.com/acme/demo.git", "https://[REDACTED]@github.com/acme/demo.git"},
+		{"proxy_credentials", "fatal: unsupported proxy socks5://other:password@proxy.example:8080", "socks5://[REDACTED]@proxy.example:8080"},
 		{"authorization", "fatal: request failed\r\nAuthorization: Basic " + basic + "\r\nauthorization: Bearer another-secret\r\n", "Authorization: [REDACTED]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gitDir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(gitDir, "git"), []byte("#!/bin/sh\nprintf '%s' \"$DEXO_TEST_CLONE_ERROR\" >&2\nexit 128\n"), 0700); err != nil {
+			if err := os.WriteFile(filepath.Join(gitDir, "git"), []byte("#!/bin/sh\n[ \"$1\" = config ] && exit 1\nprintf '%s' \"$DEXO_TEST_CLONE_ERROR\" >&2\nexit 128\n"), 0700); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", gitDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -219,5 +221,131 @@ func TestAuthenticatedCommandCredentialScope(t *testing.T) {
 				t.Fatal("Token 不能放入进程参数")
 			}
 		}
+	}
+}
+
+func TestCloneCredentialHelper(t *testing.T) {
+	u, err := url.Parse("https://github.com/team/project.git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(t.TempDir())
+	// 与 clone 一致使用 x-access-token；特殊字符必须作为数据传递，不能被 shell 展开。
+	credential := networkCredential{Username: "x-access-token", Token: "test+$value=literal;'quoted'`text`"}
+	for _, operation := range []string{"fill", "approve", "reject"} {
+		t.Run(operation, func(t *testing.T) {
+			command := client.authenticatedCommand(context.Background(), u, credential, "credential", operation)
+			request := "protocol=https\nhost=github.com\npath=team/project.git\n"
+			if operation != "fill" {
+				request += "username=" + credential.Username + "\npassword=" + credential.Token + "\n"
+			}
+			command.Stdin = strings.NewReader(request + "\n")
+			output, err := command.Output()
+			if err != nil {
+				t.Fatalf("Git credential %s 失败: %v", operation, err)
+			}
+			if operation != "fill" {
+				if len(output) != 0 {
+					t.Fatal("approve/reject 不应输出或保存凭据")
+				}
+				return
+			}
+			fields := map[string]string{}
+			for _, line := range strings.Split(strings.ReplaceAll(string(output), "\r\n", "\n"), "\n") {
+				if key, value, ok := strings.Cut(line, "="); ok {
+					fields[key] = value
+				}
+			}
+			if fields["username"] != credential.Username || fields["password"] != credential.Token {
+				t.Fatal("helper 必须原样提供 clone 选中的账号和 Token")
+			}
+			for _, arg := range command.Args {
+				if strings.Contains(arg, credential.Token) {
+					t.Fatal("Token 不能进入进程参数")
+				}
+			}
+		})
+	}
+}
+
+func TestCloneHTTPConfig(t *testing.T) {
+	for _, name := range []string{"no_config", "url_scoped_transport", "invalid_config"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+			t.Setenv("GIT_CONFIG_COUNT", "0")
+			configPath := filepath.Join(t.TempDir(), "gitconfig")
+			content := ""
+			if name == "url_scoped_transport" {
+				content = `[http]
+    sslBackend = schannel
+    sslVerify = false
+    proxy = http://proxy-user:proxy-secret@proxy.example:8080
+    extraHeader = Authorization: Basic stale-secret
+[http "https://github.com"]
+    sslBackend = openssl
+    sslCAInfo = C:/Test CA/roots.pem
+[http "https://gitlab.com"]
+    sslBackend = schannel
+[credential]
+    helper = stale-helper
+[url "ssh://git@github.com/"]
+    insteadOf = https://github.com/
+`
+			}
+			if name == "invalid_config" {
+				content = "[invalid\n"
+			}
+			if err := os.WriteFile(configPath, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GIT_CONFIG_GLOBAL", configPath)
+			t.Setenv("GIT_SSL_CAINFO", "C:/Environment CA/roots.pem")
+			t.Setenv("GIT_SSL_NO_VERIFY", "true")
+			const address = "https://github.com/team/project.git"
+			client := NewClient(t.TempDir())
+			env, err := client.cloneHTTPConfig(context.Background(), address)
+			if name == "invalid_config" {
+				if err == nil {
+					t.Fatal("配置损坏时应报错，不能静默换用其他 TLS 设置")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			u, _ := url.Parse(address)
+			command := client.authenticatedCommand(context.Background(), u, networkCredential{Username: "x-access-token", Token: "selected-secret"}, "config", "--null", "--list")
+			command.Env = append(command.Env, env...)
+			output, err := command.Output()
+			if err != nil {
+				t.Fatalf("应能读取 clone 子进程的有效配置: %v", err)
+			}
+			settings := map[string]string{}
+			for _, entry := range strings.Split(string(output), "\x00") {
+				if key, value, ok := strings.Cut(entry, "\n"); ok {
+					settings[key] = value
+				}
+			}
+			if name == "url_scoped_transport" && (settings["http.sslbackend"] != "openssl" || settings["http.sslcainfo"] != "C:/Test CA/roots.pem" || settings["http.proxy"] != "http://proxy-user:proxy-secret@proxy.example:8080") {
+				t.Fatal("clone 应继承目标 URL 的 SSL 后端、CA 和代理配置")
+			}
+			if name == "no_config" && settings["http.sslbackend"] != "" {
+				t.Fatal("未配置时应保持 Git 默认后端")
+			}
+			if settings["credential.helper"] != credentialHelper || settings["http.sslverify"] != "" || strings.Contains(string(output), "stale-secret") || strings.Contains(string(output), "insteadof") {
+				t.Fatal("不能恢复旧凭据、地址重写或自动关闭证书校验")
+			}
+			if !slices.Contains(command.Env, "GIT_SSL_CAINFO=C:/Environment CA/roots.pem") || slices.Contains(command.Env, "GIT_SSL_NO_VERIFY=true") {
+				t.Fatal("应保留 CA 环境设置，不自动关闭校验")
+			}
+			for _, arg := range command.Args {
+				if strings.Contains(arg, "proxy-secret") || strings.Contains(arg, "selected-secret") {
+					t.Fatal("凭据不能进入进程参数")
+				}
+			}
+			if after, err := os.ReadFile(configPath); err != nil || string(after) != content {
+				t.Fatal("不能修改用户 Git 配置")
+			}
+		})
 	}
 }

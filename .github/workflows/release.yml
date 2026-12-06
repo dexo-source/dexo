@@ -34,6 +34,8 @@ jobs:
           go-version-file: go.mod
       - name: Test Windows database
         run: go test ./internal/client/database/... -timeout 2m -count=1
+      - name: Test Windows clone credential helper
+        run: go test ./internal/client/app/git -run '^(TestCloneCredentialHelper|TestCloneHTTPConfig|TestAuthenticatedCommandCredentialScope|TestCredentialHelperRejectsDifferentPlatform)$' -timeout 2m -count=1
 
   release:
     needs: test-database-windows
