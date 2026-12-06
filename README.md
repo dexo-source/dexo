@@ -299,6 +299,8 @@ dexo -d git sync
 
 项目内 Git 日志带有 `project_dir` 字段。终端动效目前用于 init、submit、promote；调试模式或输出重定向时使用普通文本。按 Ctrl+C 会显示“操作终止”，关闭资源后以状态码 130 退出。
 
+init 克隆失败时会记录 ERROR 日志，`error` 保留 Git 进程错误，`git_stderr` 记录脱敏后的 Git 诊断输出，便于排查认证、网络及 Windows 环境问题。写入前会隐藏本次 Token 的明文、常见编码形式、URL 用户信息及 Authorization 头；无需开启 `--debug` 即可记录。
+
 ## 目录结构
 
 ```text

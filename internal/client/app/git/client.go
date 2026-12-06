@@ -1,13 +1,16 @@
 package git
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,6 +42,18 @@ func (e *ConflictError) Error() string {
 
 func (e *ConflictError) Unwrap() error { return e.Err }
 
+// CloneError 保留已脱敏的 Git stderr，供调用方记录诊断日志。
+type CloneError struct {
+	Stderr string
+	Err    error
+}
+
+func (e *CloneError) Error() string {
+	return fmt.Sprintf("克隆仓库失败，请检查网络、Token 的仓库读取权限和当前目录后重试: %v", e.Err)
+}
+
+func (e *CloneError) Unwrap() error { return e.Err }
+
 func NewClient(dir string) *Client {
 	return &Client{dir: dir}
 }
@@ -65,15 +80,40 @@ func (c *Client) Clone(ctx context.Context, input CloneInput) error {
 	}
 	command := c.authenticatedCommand(ctx, u, networkCredential{Username: input.Username, Token: input.Token},
 		"clone", "--origin", "origin", "--no-recurse-submodules", "--template=", "--", input.URL, ".")
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
 	_, err = command.Output()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
-		// 不转发 Git stderr，它可能包含认证信息；保留现场供用户检查。
-		return fmt.Errorf("克隆仓库失败，请检查网络、Token 的仓库读取权限和当前目录后重试: %w", err)
+		details := redactCloneDiagnostics(stderr.String(), input.Username, input.Token)
+		// 错误链中同样只保留脱敏内容，避免调用方从 ExitError 读出凭据。
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitErr.Stderr = []byte(details)
+		}
+		return &CloneError{Stderr: details, Err: err}
 	}
 	return nil
+}
+
+func redactCloneDiagnostics(details, username, token string) string {
+	secrets := []string{
+		token, url.QueryEscape(token), url.PathEscape(token),
+		base64.StdEncoding.EncodeToString([]byte(username + ":" + token)),
+	}
+	// 先替换较长编码形式，防止明文 Token 是编码字符串的一部分。
+	slices.SortFunc(secrets, func(a, b string) int { return len(b) - len(a) })
+	for _, secret := range secrets {
+		if secret != "" {
+			details = strings.ReplaceAll(details, secret, "[REDACTED]")
+		}
+	}
+	// 同时隐藏 URL 中的用户信息及完整 Authorization 头。
+	details = regexp.MustCompile(`(?i)(https?://)[^\s/]+@`).ReplaceAllString(details, "${1}[REDACTED]@")
+	details = regexp.MustCompile(`(?im)(authorization[\t ]*:[\t ]*)[^\r\n]*`).ReplaceAllString(details, "${1}[REDACTED]")
+	return strings.TrimSpace(details)
 }
 
 func (c *Client) RepositoryRoot(ctx context.Context) (string, error) {

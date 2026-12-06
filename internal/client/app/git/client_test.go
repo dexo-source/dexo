@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/url"
 	"os"
@@ -10,6 +11,68 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestCloneFailureDiagnostics(t *testing.T) {
+	const token = "secret+token/part?value=yes"
+	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	for _, tc := range []struct{ name, stderr, want string }{
+		{"windows_tls", "fatal: schannel: InitializeSecurityContext failed (0x80090302)\r\n", "schannel: InitializeSecurityContext failed (0x80090302)"},
+		{"raw_token", "fatal: helper failed: " + token, "helper failed: [REDACTED]"},
+		{"query_encoded_token", "fatal: helper failed: " + url.QueryEscape(token), "helper failed: [REDACTED]"},
+		{"path_encoded_token", "fatal: helper failed: " + url.PathEscape(token), "helper failed: [REDACTED]"},
+		{"basic_value", "fatal: helper failed: " + basic, "helper failed: [REDACTED]"},
+		{"url_credentials", "fatal: unable to access https://other:password@github.com/acme/demo.git", "https://[REDACTED]@github.com/acme/demo.git"},
+		{"authorization", "fatal: request failed\r\nAuthorization: Basic " + basic + "\r\nauthorization: Bearer another-secret\r\n", "Authorization: [REDACTED]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gitDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(gitDir, "git"), []byte("#!/bin/sh\nprintf '%s' \"$DEXO_TEST_CLONE_ERROR\" >&2\nexit 128\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", gitDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("DEXO_TEST_CLONE_ERROR", tc.stderr)
+			err := NewClient(t.TempDir()).Clone(context.Background(), CloneInput{
+				URL: "https://github.com/acme/demo.git", Username: "x-access-token", Token: token,
+			})
+			var cloneErr *CloneError
+			var exitErr *exec.ExitError
+			if !errors.As(err, &cloneErr) || !errors.As(err, &exitErr) || exitErr.ExitCode() != 128 {
+				t.Fatalf("应保留克隆错误及退出码: %v", err)
+			}
+			if !strings.Contains(cloneErr.Stderr, tc.want) {
+				t.Fatalf("应保留脱敏后的 Git 诊断: %q", cloneErr.Stderr)
+			}
+			for _, secret := range []string{token, url.QueryEscape(token), url.PathEscape(token), basic, "other:password", "another-secret"} {
+				if strings.Contains(cloneErr.Stderr+string(exitErr.Stderr)+err.Error(), secret) {
+					t.Fatal("诊断及错误链中不能保留认证信息")
+				}
+			}
+		})
+	}
+}
+
+func TestCloneStartFailure(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	err := NewClient(t.TempDir()).Clone(context.Background(), CloneInput{
+		URL: "https://github.com/acme/demo.git", Username: "x-access-token", Token: "selected-secret",
+	})
+	var cloneErr *CloneError
+	if !errors.As(err, &cloneErr) || !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("Git 未安装时也应保留底层启动错误: %v", err)
+	}
+}
+
+func TestCloneCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := NewClient(t.TempDir()).Clone(ctx, CloneInput{
+		URL: "https://github.com/acme/demo.git", Username: "x-access-token", Token: "selected-secret",
+	})
+	var cloneErr *CloneError
+	if !errors.Is(err, context.Canceled) || errors.As(err, &cloneErr) {
+		t.Fatalf("取消不能变成克隆失败日志: %v", err)
+	}
+}
 
 func installNetworkTestGit(t *testing.T, script string) {
 	t.Helper()
