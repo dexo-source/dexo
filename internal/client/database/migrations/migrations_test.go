@@ -155,7 +155,10 @@ func TestUpgradeFromCredentialSchema(t *testing.T) {
 	if err := database.First(&saved, credential.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if saved != credential {
+	if saved.ID != credential.ID || saved.Name != credential.Name ||
+		saved.Platform != credential.Platform || saved.Username != credential.Username ||
+		saved.Token != credential.Token || !saved.CreatedAt.Equal(credential.CreatedAt) ||
+		!saved.UpdatedAt.Equal(credential.UpdatedAt) {
 		t.Fatal("从旧版本升级不能改动已有凭据")
 	}
 }
